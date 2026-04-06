@@ -1,0 +1,164 @@
+ ▐▛███▜▌   Claude Code v2.1.92
+▝▜█████▛▘  glm-5-turbo · API Usage Billing
+  ▘▘ ▝▝    ~/Documents/agent/nanoclaw
+
+❯ /clear                                                                        
+  ⎿  (no content)
+
+❯ 把sqlite看作资源，梳理容器和sqlite和RegisteredGroup的关系，重点讲RegisteredGr 
+oup拥有哪些资源，注册和启动监听新的message流程中与sqlite和容器的关系            
+  ⎿  ⧉ Selected 1 lines from src/index.ts in Trae CN
+
+⏺ Let me read the key source files to trace these relationships.
+
+  Read 5 files (ctrl+o to expand)
+
+⏺ RegisteredGroup、SQLite、容器 三者关系梳理
+
+  一、RegisteredGroup 拥有的资源
+
+  一个 RegisteredGroup（src/types.ts:35）拥有以下资源层：
+
+  ┌────────────┬───────────────────────────────────────┬───────────────────┐
+  │  资源类型  │               具体资源                │     存储位置      │
+  ├────────────┼───────────────────────────────────────┼───────────────────┤
+  │            │ name, folder, trigger, added_at,      │ SQLite            │
+  │ 元数据     │ isMain, requiresTrigger,              │ registered_groups │
+  │            │ containerConfig                       │  表               │
+  ├────────────┼───────────────────────────────────────┼───────────────────┤
+  │            │ Claude Agent SDK 的                   │ SQLite sessions   │
+  │ 会话       │ session_id（跨重启保持连续对话）      │ 表（key =         │
+  │            │                                       │ group.folder）    │
+  ├────────────┼───────────────────────────────────────┼───────────────────┤
+  │            │                                       │ SQLite messages   │
+  │ 消息历史   │ 该 JID 下的所有聊天记录               │ 表（key =         │
+  │            │                                       │ chat_jid）        │
+  ├────────────┼───────────────────────────────────────┼───────────────────┤
+  │            │                                       │ SQLite            │
+  │ 定时任务   │ cron/interval/once 调度的任务         │ scheduled_tasks   │
+  │            │                                       │ 表（key =         │
+  │            │                                       │ group_folder）    │
+  ├────────────┼───────────────────────────────────────┼───────────────────┤
+  │ 容器文件系 │ CLAUDE.md、logs/、自定义文件          │ groups/{folder}/  │
+  │ 统         │                                       │ 目录              │
+  ├────────────┼───────────────────────────────────────┼───────────────────┤
+  │ 容器 IPC   │ 消息输入管道、响应输出、任务指令      │ data/ipc/{folder} │
+  │            │                                       │ / 目录            │
+  ├────────────┼───────────────────────────────────────┼───────────────────┤
+  │ 容器会话   │ .claude/settings.json、skills/、agent │ data/sessions/{fo │
+  │            │ -runner-src/                          │ lder}/ 目录       │
+  ├────────────┼───────────────────────────────────────┼───────────────────┤
+  │            │                                       │ GroupQueue        │
+  │ 运行时容器 │ 当前活跃的 Docker 容器                │ 内存状态（process │
+  │ 进程       │                                       │  +                │
+  │            │                                       │ containerName）   │
+  └────────────┴───────────────────────────────────────┴───────────────────┘
+
+  Main 组独有特权：额外挂载项目根目录（只读）、store/SQLite 目录（可写）、global
+   目录（可写），即 main 容器可以直接读写 SQLite 数据库。
+
+  二、注册流程（registerGroup，src/index.ts:124）
+
+  容器/Agent 通过 IPC 发起注册请求
+          │
+          ▼
+  IPC Watcher (src/ipc.ts) 调用 registerGroup(jid, group)
+          │
+          ├─ 1. resolveGroupFolderPath(group.folder) — 校验 folder 合法性
+          │
+          ├─ 2. 写入内存: registeredGroups[jid] = group
+          │
+          ├─ 3. 持久化到 SQLite: setRegisteredGroup(jid, group)
+          │     → INSERT OR REPLACE INTO registered_groups
+          │     → 同时将 containerConfig JSON 序列化存储
+          │
+          ├─ 4. 创建文件系统: groups/{folder}/logs/
+          │
+          └─ 5. 复制 CLAUDE.md 模板到 groups/{folder}/CLAUDE.md
+                （从 groups/main/ 或 groups/global/ 取模板）
+
+  关键点：注册是双写——内存中的 registeredGroups Map 和 SQLite 的
+  registered_groups 表同时更新。启动时通过 loadState() →
+  getAllRegisteredGroups() 从 SQLite 恢复到内存。
+
+  三、消息监听流程（startMessageLoop，src/index.ts:417）
+
+  启动时: main()
+    ├─ initDatabase()          → 打开 SQLite (store/messages.db)
+    ├─ loadState()             → 从 SQLite 加载
+  registeredGroups、sessions、lastTimestamp
+    ├─ channels[].connect()    → 连接各 channel（WhatsApp/Telegram/...）
+    └─ startMessageLoop()      → 进入轮询循环
+
+  消息循环（每 POLL_INTERVAL 一次）:
+    ┌─────────────────────────────────────────────────────────┐
+    │  1. jids = Object.keys(registeredGroups)                │
+    │     ↓                                                   │
+    │  2. getNewMessages(jids, lastTimestamp)  ←── 查 SQLite  │
+    │     ↓                                                   │
+    │  3. 遍历新消息，按 chatJid 分组                           │
+    │     ↓                                                   │
+    │  4. 对每个 group:                                       │
+    │     ├─ 检查 trigger pattern（非 main 组需要触发词）       │
+    │     ├─ getMessagesSince() ←── 再查 SQLite 拉全量上下文    │
+    │     ├─ formatMessages() → 构造 prompt                    │
+    │     └─ 分两条路径:                                       │
+    │        ├─ 容器已活跃? → queue.sendMessage()              │
+    │        │   → 写 IPC 文件 data/ipc/{folder}/input/*.json  │
+    │        │   → 容器通过文件监听读取，无需重启                │
+    │        │                                                  │
+    │        └─ 无活跃容器? → queue.enqueueMessageCheck()      │
+    │            → runForGroup() → processGroupMessages()     │
+    │            → runContainerAgent(group, input, ...)       │
+    │              ├─ buildVolumeMounts(group, isMain)         │
+    │              │   ├─ groups/{folder}/        → /workspace/group     │
+    │              │   ├─ data/sessions/{folder}/ → /home/node/.claude   │
+    │              │   ├─ data/ipc/{folder}/      → /workspace/ipc       │
+    │              │   ├─ data/sessions/{folder}/agent-runner-src/       │
+    │              │   │                        → /app/src               │
+    │              │   └─ [main] store/         → /workspace/project/store│
+    │              ├─ spawn 容器进程                                      │
+    │              ├─ stdin 写入 JSON input                              │
+    │              └─ stdout 解析 OUTPUT_MARKER → 调用 onOutput 回调     │
+    │                  → channel.sendMessage() → 发回用户                 │
+    └─────────────────────────────────────────────────────────┘
+
+  四、三者关系总结
+
+                      ┌──────────────┐
+                      │   SQLite DB  │  (store/messages.db)
+                      │              │
+                      │ registered_  │──── 启动时加载 ───→ 内存 registeredGroups
+   Map
+                      │   groups     │                       │
+                      │ messages     │←── 轮询查询 ──────── startMessageLoop()
+                      │ sessions     │←── 读写 session ───── runAgent()
+                      │ scheduled_   │←── 读取任务 ─────────
+  writeTasksSnapshot()
+                      │   tasks      │                       │
+                      │ router_state │←── 游标/时间戳 ───── saveState()
+                      └──────────────┘
+                            │
+                            │ [仅 main 组] 挂载为可写卷
+                            ▼
+                      ┌──────────────┐
+                      │   Container  │  (Docker, per-group)
+                      │              │
+                      │ /workspace/  │←── group 文件夹 (CLAUDE.md, logs)
+                      │   group      │
+                      │ /workspace/  │←── IPC 输入/输出管道
+                      │   ipc        │
+                      │ /home/node/  │←── Claude 会话 + skills
+                      │   .claude    │
+                      │ /app/src     │←── agent-runner 源码 (可自定义)
+                      └──────────────┘
+
+  - SQLite 
+  是唯一的持久化层，所有运行时状态（注册信息、消息、游标、会话、任务）都存在这里
+  - 容器是临时的执行环境，每次 spawn 都是全新的，通过 volume mount 访问 group
+  资源
+  - RegisteredGroup 是连接两者的桥梁：它的 jid 决定 SQLite
+  中哪些消息属于它，它的 folder 决定容器挂载哪些目录，它的 isMain 决定容器是否有
+   SQLite 写入权限
+
+✻ Sautéed for 49s
