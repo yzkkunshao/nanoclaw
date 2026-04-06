@@ -1,10 +1,34 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
 # NanoClaw
 
 Personal Claude assistant. See [README.md](README.md) for philosophy and setup. See [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) for architecture decisions.
 
 ## Quick Context
 
-Single Node.js process with skill-based channel system. Channels (WhatsApp, Telegram, Slack, Discord, Gmail) are skills that self-register at startup. Messages route to Claude Agent SDK running in containers (Linux VMs). Each group has isolated filesystem and memory.
+Single Node.js process with skill-based channel system. Channels (WhatsApp, Telegram, Slack, Discord, Gmail, Feishu) are skills that self-register at startup. Messages route to Claude Agent SDK running in containers (Linux VMs). Each group has isolated filesystem and memory.
+
+## Architecture
+
+```
+User Message
+    → Channel (WhatsApp/Telegram/Slack/...) via src/channels/
+    → Router (src/router.ts) — formatting and outbound routing
+    → Group Queue (src/group-queue.ts) — per-group concurrency control
+    → Container Runner (src/container-runner.ts) — spawns agent in isolated container
+    → IPC (src/ipc.ts) — filesystem-based host↔container communication
+    → Claude Agent SDK (container/agent-runner/) — runs Claude with tools
+    → Response → Router → Channel → User
+```
+
+Key architectural decisions:
+- **IPC via filesystem**: Host writes JSON request to a mounted file, container reads it, writes JSON response back. No network IPC needed.
+- **Container isolation**: Each group gets its own container with isolated filesystem. Security allowlist in `src/mount-security.ts` controls which paths can be mounted.
+- **Credential proxy** (`src/credential-proxy.ts`): Injects secrets from OneCLI vault into containers at request time — containers never hold persistent credentials.
+- **SQLite state** (`src/db.ts`): Persists messages, groups, sessions, and scheduled tasks in a single `data/nanoclaw.db` file.
+- **Task scheduler** (`src/task-scheduler.ts`): Supports cron, interval, and one-shot scheduled tasks per group.
 
 ## Key Files
 
@@ -12,14 +36,19 @@ Single Node.js process with skill-based channel system. Channels (WhatsApp, Tele
 |------|---------|
 | `src/index.ts` | Orchestrator: state, message loop, agent invocation |
 | `src/channels/registry.ts` | Channel registry (self-registration at startup) |
+| `src/group-queue.ts` | Per-group message queue with concurrency control |
 | `src/ipc.ts` | IPC watcher and task processing |
 | `src/router.ts` | Message formatting and outbound routing |
 | `src/config.ts` | Trigger pattern, paths, intervals |
 | `src/container-runner.ts` | Spawns agent containers with mounts |
-| `src/task-scheduler.ts` | Runs scheduled tasks |
+| `src/container-runtime.ts` | Container lifecycle and runtime abstraction |
+| `src/credential-proxy.ts` | OneCLI secret injection into containers |
+| `src/mount-security.ts` | Path allowlist for container volume mounts |
+| `src/task-scheduler.ts` | Runs scheduled tasks (cron/interval/once) |
 | `src/db.ts` | SQLite operations |
 | `groups/{name}/CLAUDE.md` | Per-group memory (isolated) |
-| `container/skills/` | Skills loaded inside agent containers (browser, status, formatting) |
+| `container/agent-runner/` | Container-side Claude Agent SDK code |
+| `container/skills/` | Skills loaded inside agent containers |
 
 ## Secrets / Credentials / Proxy (OneCLI)
 
@@ -53,10 +82,19 @@ Before creating a PR, adding a skill, or preparing any contribution, you MUST re
 Run commands directly—don't tell the user to run them.
 
 ```bash
-npm run dev          # Run with hot reload
-npm run build        # Compile TypeScript
+npm run dev          # Run with hot reload (tsx)
+npm run build        # Compile TypeScript (tsc)
+npm run typecheck    # Type check only, no emit
+npm test             # Run all tests (Vitest)
+npm run test:watch   # Tests in watch mode
+npm run lint         # ESLint on src/
+npm run lint:fix     # Auto-fix ESLint issues
+npm run format       # Format with Prettier
+npm run format:check # Check formatting without changing files
 ./container/build.sh # Rebuild agent container
 ```
+
+CI (`.github/workflows/ci.yml`) runs on PRs to main: format check → TypeScript compilation → tests. All three must pass.
 
 Service management:
 ```bash
@@ -70,6 +108,13 @@ systemctl --user start nanoclaw
 systemctl --user stop nanoclaw
 systemctl --user restart nanoclaw
 ```
+
+## Code Style
+
+- TypeScript strict mode, target ES2022, NodeNext modules
+- ESLint v9 flat config: no unused vars, no `any` types, no catch-all blocks
+- Prettier: single quotes
+- Test framework: Vitest (`*.test.ts` files)
 
 ## Troubleshooting
 

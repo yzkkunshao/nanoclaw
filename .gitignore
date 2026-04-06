@@ -36,3 +36,5 @@ groups/global/*
 .nanoclaw/
 
 agents-sdk-docs
+.claude/skills/branch-setup
+.mcp.json
