@@ -80,11 +80,13 @@ export function startCredentialProxy(
           }
         }
 
+        // Strip trailing slash from base path so joining never produces "//"
+        const basePath = upstreamUrl.pathname.replace(/\/$/, '');
         const upstream = makeRequest(
           {
             hostname: upstreamUrl.hostname,
             port: upstreamUrl.port || (isHttps ? 443 : 80),
-            path: req.url,
+            path: basePath + (req.url || '/'),
             method: req.method,
             headers,
           } as RequestOptions,
