@@ -69,6 +69,10 @@ Unix 系统创建新进程采用 **fork + exec** 模型：
 spawn(command: string, args: string[], options?: SpawnOptions): ChildProcess
 ```
 
+#### Node.js 官方文档解释
+
+`child_process.spawn(command[, args][, options])` 使用给定的 command 和 args 异步地衍生一个新进程。不创建 shell（除非指定 `shell: true`），返回 ChildProcess 实例，通过流（stdin/stdout/stderr）与子进程通信。这是 child_process 模块中最通用的方法，其他方法（exec、execFile、fork）都基于它实现。
+
 #### 操作系统层面的执行过程
 
 ```
@@ -89,41 +93,6 @@ Node.js 主进程 (PID 1000)
     ▼
 主进程事件循环正常运转
 ```
-
-#### 关键系统调用
-
-| 系统调用 | 作用 |
-|----------|------|
-| `pipe()` | 创建管道对（读端 + 写端），用于父子进程通信 |
-| `fork()` | 复制当前进程，创建子进程 |
-| `execve()` | 用新程序替换子进程的内存映像 |
-| `dup2()` | 将子进程的 fd 0/1/2 重定向到管道 |
-
-> **`dup2()` 的作用**：`dup2(old_fd, new_fd)` 将 `new_fd` 指向 `old_fd` 所指的同一个文件/管道。例如 `dup2(pipe_write_fd, 1)` 让 fd 1（stdout）指向管道写端——此后所有 `printf()` 输出都写入管道而不是终端。这是 shell 管道 `|`、重定向 `>` 的底层机制。
-
-```typescript
-spawn('docker', ['run', '-i', '--rm', 'image'], {
-  stdio: ['pipe', 'pipe', 'pipe'],  // 每个元素调用 pipe()
-  cwd: '/tmp',                       // 子进程调用 chdir('/tmp')
-  env: { FOO: 'bar' },               // 传递给 execve 的环境变量
-  detached: true,                     // 子进程调用 setsid()
-  uid: 1000,                          // 子进程调用 setuid(1000)
-  gid: 1000,                          // 子进程调用 setgid(1000)
-});
-```
-
-**stdio 选项与 OS 原语的对应**：
-
-| stdio 值 | OS 行为 |
-|----------|---------|
-| `'pipe'` | 调用 `pipe()` 创建管道，子进程写、父进程读 |
-| `'inherit'` | 子进程的 fd 直接指向父进程的同一个终端设备 |
-| `'ignore'` | 子进程的 fd 指向 `/dev/null` |
-| `fd number` | 子进程的 fd 直接 `dup2()` 到指定的已打开文件 |
-
-**detached 选项**：底层调用 `setsid()`，让子进程成为新的会话领导者和进程组组长。效果是：父进程退出后子进程继续存活，不受父进程终端的信号影响。
-
-> **`proc.unref()` 的作用**：默认情况下，Node.js 事件循环会保持对子进程的引用——只要子进程还活着，父进程就不会退出。`proc.unref()` 告诉事件循环"不要因为这个子进程而阻止父进程退出"。这不会杀死子进程，只是解除了父子进程之间的生命周期绑定。通常与 `detached: true` 配合使用。
 
 #### NanoClaw 使用场景
 
@@ -161,6 +130,43 @@ proc.unref();  // 告诉事件循环不要等这个子进程
 - `detached: true` + `proc.unref()` → 子进程成为独立守护进程
 - stdout/stderr 重定向到文件而非 pipe → 父进程重启时不会触发 SIGPIPE
 - 父进程关闭 fd → 子进程通过 fork 继承了副本，不受影响
+
+#### 关键系统调用
+
+| 系统调用 | 作用 |
+|----------|------|
+| `pipe()` | 创建管道对（读端 + 写端），用于父子进程通信 |
+| `fork()` | 复制当前进程，创建子进程 |
+| `execve()` | 用新程序替换子进程的内存映像 |
+| `dup2()` | 将子进程的 fd 0/1/2 重定向到管道 |
+
+> **`dup2()` 的作用**：`dup2(old_fd, new_fd)` 将 `new_fd` 指向 `old_fd` 所指的同一个文件/管道。例如 `dup2(pipe_write_fd, 1)` 让 fd 1（stdout）指向管道写端——此后所有 `printf()` 输出都写入管道而不是终端。这是 shell 管道 `|`、重定向 `>` 的底层机制。
+
+#### 参数与 OS 原语对应
+
+```typescript
+spawn('docker', ['run', '-i', '--rm', 'image'], {
+  stdio: ['pipe', 'pipe', 'pipe'],  // 每个元素调用 pipe()
+  cwd: '/tmp',                       // 子进程调用 chdir('/tmp')
+  env: { FOO: 'bar' },               // 传递给 execve 的环境变量
+  detached: true,                     // 子进程调用 setsid()
+  uid: 1000,                          // 子进程调用 setuid(1000)
+  gid: 1000,                          // 子进程调用 setgid(1000)
+});
+```
+
+**stdio 选项与 OS 原语的对应**：
+
+| stdio 值 | OS 行为 |
+|----------|---------|
+| `'pipe'` | 调用 `pipe()` 创建管道，子进程写、父进程读 |
+| `'inherit'` | 子进程的 fd 直接指向父进程的同一个终端设备 |
+| `'ignore'` | 子进程的 fd 指向 `/dev/null` |
+| `fd number` | 子进程的 fd 直接 `dup2()` 到指定的已打开文件 |
+
+**detached 选项**：底层调用 `setsid()`，让子进程成为新的会话领导者和进程组组长。效果是：父进程退出后子进程继续存活，不受父进程终端的信号影响。
+
+> **`proc.unref()` 的作用**：默认情况下，Node.js 事件循环会保持对子进程的引用——只要子进程还活着，父进程就不会退出。`proc.unref()` 告诉事件循环"不要因为这个子进程而阻止父进程退出"。这不会杀死子进程，只是解除了父子进程之间的生命周期绑定。通常与 `detached: true` 配合使用。
 
 #### 进程关系图
 
@@ -200,6 +206,10 @@ proc.unref();  // 告诉事件循环不要等这个子进程
 execSync(command: string, options?: ExecSyncOptions): Buffer | string
 ```
 
+#### Node.js 官方文档解释
+
+`child_process.execSync(command[, options])` 同步执行一个 shell 命令并返回其 stdout。命令通过 shell 执行（默认 `/bin/sh`），支持管道、重定向等 shell 特性。会阻塞 Node.js 事件循环，直到子进程完全退出。返回值是 Buffer（除非指定 `encoding`）。适用于简单的命令行工具调用，不适用于大量数据输出。
+
 #### 操作系统层面的执行过程
 
 ```
@@ -219,6 +229,44 @@ Node.js 主进程 (PID 1000)
     ▼
 继续执行下一行代码
 ```
+
+#### NanoClaw 使用场景
+
+**场景 1：停止容器**（`src/container-runtime.ts:65`）
+
+```typescript
+execSync(`${CONTAINER_RUNTIME_BIN} stop -t 1 ${name}`, { stdio: 'pipe' });
+```
+
+- `docker stop -t 1` 先发 SIGTERM，1 秒后发 SIGKILL
+- `stdio: 'pipe'` 抑制输出，避免日志污染
+- 容器名先用正则 `/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/` 校验，防止 shell 注入
+
+**场景 2：检查 Docker 状态**（`src/container-runtime.ts:71`）
+
+```typescript
+execSync(`${CONTAINER_RUNTIME_BIN} info`, {
+  stdio: 'pipe',
+  timeout: 10000,
+});
+```
+
+- 启动阶段调用一次，`docker info` 通常几百毫秒就返回
+- `timeout: 10000` 防止 Docker 无响应时永久阻塞
+- 为什么用 execSync 而不是异步版本：启动阶段阻塞可接受，后续消息处理用异步路径
+
+**场景 3：清理孤儿容器**（`src/container-runtime.ts:111`）
+
+```typescript
+const output = execSync(
+  `${CONTAINER_RUNTIME_BIN} ps --filter name=nanoclaw- --format '{{.Names}}'`,
+  { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8' },
+);
+const orphans = output.trim().split('\n').filter(Boolean);
+```
+
+- 需要拿到命令输出，所以用 `encoding: 'utf-8'` 让返回值为 string
+- 仍然是启动阶段的一次性调用
 
 #### 关键系统调用
 
@@ -275,44 +323,6 @@ execSync('echo hello', { stdio: 'ignore' });
 
 Node.js 设置一个定时器，超时后向子进程发送 SIGTERM，如果还不退出再发 SIGKILL，然后让 `waitpid()` 返回。
 
-#### NanoClaw 使用场景
-
-**场景 1：停止容器**（`src/container-runtime.ts:65`）
-
-```typescript
-execSync(`${CONTAINER_RUNTIME_BIN} stop -t 1 ${name}`, { stdio: 'pipe' });
-```
-
-- `docker stop -t 1` 先发 SIGTERM，1 秒后发 SIGKILL
-- `stdio: 'pipe'` 抑制输出，避免日志污染
-- 容器名先用正则 `/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/` 校验，防止 shell 注入
-
-**场景 2：检查 Docker 状态**（`src/container-runtime.ts:71`）
-
-```typescript
-execSync(`${CONTAINER_RUNTIME_BIN} info`, {
-  stdio: 'pipe',
-  timeout: 10000,
-});
-```
-
-- 启动阶段调用一次，`docker info` 通常几百毫秒就返回
-- `timeout: 10000` 防止 Docker 无响应时永久阻塞
-- 为什么用 execSync 而不是异步版本：启动阶段阻塞可接受，后续消息处理用异步路径
-
-**场景 3：清理孤儿容器**（`src/container-runtime.ts:111`）
-
-```typescript
-const output = execSync(
-  `${CONTAINER_RUNTIME_BIN} ps --filter name=nanoclaw- --format '{{.Names}}'`,
-  { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8' },
-);
-const orphans = output.trim().split('\n').filter(Boolean);
-```
-
-- 需要拿到命令输出，所以用 `encoding: 'utf-8'` 让返回值为 string
-- 仍然是启动阶段的一次性调用
-
 #### 进程关系图
 
 ```
@@ -337,6 +347,10 @@ init/systemd (PID 1)
 execFile(file: string, args: string[], options?, callback?): ChildProcess
 ```
 
+#### Node.js 官方文档解释
+
+`child_process.execFile(file[, args][, options][, callback])` 类似 exec() 但默认不衍生 shell。直接执行指定的可执行文件，参数作为独立数组传递，避免了 shell 注入风险。返回 ChildProcess 实例。如果需要 shell 的特性（通配符、管道），应显式设置 `shell: true`。
+
 #### 操作系统层面的执行过程
 
 ```
@@ -353,6 +367,38 @@ Node.js 主进程 (PID 1000)
     │     同步版本 (execFileSync)：waitpid() 阻塞等待
     ▼
 ```
+
+#### NanoClaw 使用场景
+
+**执行清理脚本**（`src/session-cleanup.ts:10`）
+
+```typescript
+const SCRIPT_PATH = path.resolve(process.cwd(), 'scripts/cleanup-sessions.sh');
+
+execFile('/bin/bash', [SCRIPT_PATH], { timeout: 60_000 }, (err, stdout) => {
+  if (err) {
+    logger.error({ err }, 'Session cleanup failed');
+    return;
+  }
+  const summary = stdout.trim().split('\n').pop();
+  if (summary) logger.info(summary);
+});
+```
+
+- 用 `execFile` 而非 `execSync`：清理是异步操作，不应阻塞主循环
+- 参数以数组传递（`[SCRIPT_PATH]`），不经过 shell 解析，避免注入风险
+- `timeout: 60_000`：清理脚本最多运行 60 秒
+
+#### 与 execSync 的对比
+
+| 特征 | execSync | execFile / execFileSync |
+|------|----------|------------------------|
+| 是否经过 shell | 是，`/bin/sh -c` | 否，直接 execve |
+| fork 次数 | 2 次（Node→sh→命令） | 1 次（Node→命令） |
+| 命令注入风险 | 高（shell 解析特殊字符） | 低（参数数组传递） |
+| 能否用管道/通配符 | 能（shell 处理） | 不能 |
+| 返回时机 | 同步阻塞，子进程退出后返回 | 异步回调（execFile）/ 同步阻塞（execFileSync） |
+| 适用场景 | 需要 shell 语法的一次性命令 | 直接执行程序、运行脚本 |
 
 #### 关键系统调用
 
@@ -382,38 +428,6 @@ execFile('/bin/bash', ['scripts/cleanup.sh'], {
 
 **`shell` 选项**：虽然 `execFile` 默认不经过 shell，但可以设置 `shell: true` 让参数通过 shell 解析。这样做会失去安全优势（参数不再被隔离），但能用 shell 特性如通配符。NanoClaw 不使用此选项。
 
-#### 与 execSync 的对比
-
-| 特征 | execSync | execFile / execFileSync |
-|------|----------|------------------------|
-| 是否经过 shell | 是，`/bin/sh -c` | 否，直接 execve |
-| fork 次数 | 2 次（Node→sh→命令） | 1 次（Node→命令） |
-| 命令注入风险 | 高（shell 解析特殊字符） | 低（参数数组传递） |
-| 能否用管道/通配符 | 能（shell 处理） | 不能 |
-| 返回时机 | 同步阻塞，子进程退出后返回 | 异步回调（execFile）/ 同步阻塞（execFileSync） |
-| 适用场景 | 需要 shell 语法的一次性命令 | 直接执行程序、运行脚本 |
-
-#### NanoClaw 使用场景
-
-**执行清理脚本**（`src/session-cleanup.ts:10`）
-
-```typescript
-const SCRIPT_PATH = path.resolve(process.cwd(), 'scripts/cleanup-sessions.sh');
-
-execFile('/bin/bash', [SCRIPT_PATH], { timeout: 60_000 }, (err, stdout) => {
-  if (err) {
-    logger.error({ err }, 'Session cleanup failed');
-    return;
-  }
-  const summary = stdout.trim().split('\n').pop();
-  if (summary) logger.info(summary);
-});
-```
-
-- 用 `execFile` 而非 `execSync`：清理是异步操作，不应阻塞主循环
-- 参数以数组传递（`[SCRIPT_PATH]`），不经过 shell 解析，避免注入风险
-- `timeout: 60_000`：清理脚本最多运行 60 秒
-
 #### 进程关系图
 
 ```
@@ -434,6 +448,10 @@ Node.js 主进程 (PID 1000)
 process.on('SIGTERM', (signal: string) => void): void
 process.on('SIGINT', (signal: string) => void): void
 ```
+
+#### Node.js 官方文档解释
+
+`process.on('signal', listener)` 为进程注册信号事件监听器。Node.js 默认对 SIGTERM 执行退出，对 SIGINT 也执行退出。注册监听器后，进程不会因该信号退出，而是执行监听器回调。注意：SIGKILL 和 SIGSTOP 无法被捕获。信号处理函数中不应执行耗时操作，因为某些信号可能会被操作系统重复发送。
 
 #### 操作系统层面的信号投递
 
@@ -518,6 +536,10 @@ process.on('uncaughtException', (error: Error) => void): void
 process.on('unhandledRejection', (reason: unknown) => void): void
 ```
 
+#### Node.js 官方文档解释
+
+`process.on('uncaughtException', listener)` 捕获未被 try/catch 处理的异常。Node.js 官方不建议使用此事件恢复应用状态（因为可能导致资源泄漏和不一致状态），推荐的做法是记录异常日志后立即关闭进程。在 Node.js 中，未捕获的异常默认会导致进程退出（退出码 1）。
+
 #### 操作系统层面的关系
 
 V8 引擎在 JS 代码抛出异常且未被 try/catch 捕获时，会触发 `uncaughtException` 事件。这不是操作系统信号，而是 **V8 层面的异常传播机制**。但如果未被处理，Node.js 默认会将异常打印到 stderr 然后以退出码 1 调用 `exit()`。
@@ -582,6 +604,10 @@ process.on('unhandledRejection', (reason) => {
 process.kill(pid: number, signal?: string | number): boolean
 ```
 
+#### Node.js 官方文档解释
+
+`process.kill(pid[, signal])` 向指定进程发送信号。当 signal 为 0 时，仅检测进程是否存在（不实际发送信号），这是检查进程存活状态的惯用方法。不是所有信号都能被目标进程捕获（SIGKILL 和 SIGSTOP 不可捕获）。发送信号需要当前进程有相应的权限。
+
 #### 操作系统层面的执行
 
 ```
@@ -598,10 +624,6 @@ process.kill(pid, signal)
     │  或抛出 Error（进程不存在 / 无权限）
     ▼
 ```
-
-**signal=0 的妙用**：`kill(pid, 0)` 不发送任何信号，仅检查进程是否存在。如果进程存在返回 `true`，不存在则抛出异常。这是一个进程存活检测的经典技巧。
-
-**负 PID 的含义**：`kill(-pid, signal)` 向整个进程组发送信号。负号是 POSIX 规范中表示进程组 ID 的方式。
 
 #### NanoClaw 使用场景
 
@@ -644,6 +666,10 @@ try {
 container.kill('SIGKILL');  // SIGKILL 不能被捕获，立即终止
 ```
 
+**signal=0 的妙用**：`kill(pid, 0)` 不发送任何信号，仅检查进程是否存在。如果进程存在返回 `true`，不存在则抛出异常。这是一个进程存活检测的经典技巧。
+
+**负 PID 的含义**：`kill(-pid, signal)` 向整个进程组发送信号。负号是 POSIX 规范中表示进程组 ID 的方式。
+
 #### 进程关系图
 
 ```
@@ -671,6 +697,10 @@ process.kill(-1001, 'SIGTERM')
 process.exit(code?: number): never
 ```
 
+#### Node.js 官方文档解释
+
+`process.exit([code])` 以指定的退出码终止 Node.js 进程。默认退出码为 0（成功）。调用此方法会强制退出进程，即使仍有异步操作未完成（如定时器、I/O 请求）。推荐使用 process.exitCode 设置退出码，让进程自然退出，而非直接调用 process.exit()。
+
 #### 操作系统层面的执行过程
 
 ```
@@ -693,13 +723,6 @@ process.exit(0)
 进程消失
 ```
 
-**退出码含义**：
-
-| 退出码 | 含义 | NanoClaw 使用场景 |
-|--------|------|-------------------|
-| 0 | 正常退出 | 优雅关闭完成 |
-| 1 | 一般错误 | 未捕获异常、启动失败 |
-
 #### NanoClaw 使用场景
 
 ```typescript
@@ -714,6 +737,13 @@ process.on('uncaughtException', (err) => {
 ```
 
 `process.exit()` 会**立即**终止进程。如果在 exit 之前有未完成的异步操作（如正在写入的数据库事务），它们会被丢弃。这就是为什么 NanoClaw 在 `shutdown()` 中先完成所有清理工作，最后才调用 `process.exit(0)`。
+
+**退出码含义**：
+
+| 退出码 | 含义 | NanoClaw 使用场景 |
+|--------|------|-------------------|
+| 0 | 正常退出 | 优雅关闭完成 |
+| 1 | 一般错误 | 未捕获异常、启动失败 |
 
 ---
 
@@ -737,6 +767,12 @@ process.on('uncaughtException', (err) => {
 fs.writeFileSync(path: string, data: string | Buffer, options?): void
 fs.renameSync(oldPath: string, newPath: string): void
 ```
+
+#### Node.js 官方文档解释
+
+`fs.writeFileSync(file, data[, options])` — 同步地将数据写入文件。如果文件已存在则覆盖。options 可指定编码（如 'utf-8'）、文件模式（mode）和标志（flag，默认 'w'）。如果 data 是 Buffer 则忽略编码选项。写入失败时抛出异常。
+
+`fs.renameSync(oldPath, newPath)` — 同步地将文件从 oldPath 重命名/移动到 newPath。在 POSIX 系统上，如果 newPath 已存在则会被覆盖。在同一文件系统内，rename 是原子操作。跨文件系统的移动会抛出错误（需要手动复制+删除）。
 
 #### 操作系统层面的执行过程
 
@@ -764,15 +800,6 @@ fs.renameSync(oldPath: string, newPath: string): void
 ```
 
 为什么 `rename` 是原子的？因为它只修改目录项（一个磁盘块的写入），不涉及数据块的移动。POSIX 规范保证 `rename()` 在同一文件系统上是原子操作。
-
-#### 关键系统调用
-
-| 系统调用 | 作用 |
-|----------|------|
-| `open()` | 打开/创建文件，返回 fd |
-| `write()` | 通过 fd 向文件写入数据 |
-| `close()` | 关闭 fd |
-| `rename()` | 原子性地重命名/移动文件 |
 
 #### NanoClaw 使用场景
 
@@ -821,6 +848,15 @@ function writeIpcFile(dir: string, data: object): string {
     │                            │  unlinkSync → 删除         │
 ```
 
+#### 关键系统调用 / 参数与 OS 原语对应
+
+| 系统调用 | 作用 |
+|----------|------|
+| `open()` | 打开/创建文件，返回 fd |
+| `write()` | 通过 fd 向文件写入数据 |
+| `close()` | 关闭 fd |
+| `rename()` | 原子性地重命名/移动文件 |
+
 ---
 
 ### 2.2 fs.readFileSync
@@ -828,6 +864,10 @@ function writeIpcFile(dir: string, data: object): string {
 ```
 fs.readFileSync(path: string, options?: BufferEncoding | Object): string | Buffer
 ```
+
+#### Node.js 官方文档解释
+
+`fs.readFileSync(path[, options])` — 同步读取整个文件内容并返回。如果指定 encoding 则返回字符串，否则返回 Buffer。options 可以是字符串（编码名）或对象。文件不存在时抛出 ENOENT 异常。
 
 #### 操作系统层面的执行过程
 
@@ -853,15 +893,6 @@ fs.readFileSync('/path/to/file', 'utf-8')
 返回文件内容
 ```
 
-#### 关键系统调用
-
-| 系统调用 | 作用 |
-|----------|------|
-| `open()` | 打开文件，返回 fd |
-| `fstat()` | 获取文件元数据（大小等） |
-| `read()` | 从 fd 读取数据到 buffer |
-| `close()` | 关闭 fd |
-
 #### NanoClaw 使用场景
 
 **读取 IPC 消息**（`src/ipc.ts:76`）
@@ -878,6 +909,15 @@ data = fs.readFileSync(STATE_FILE, 'utf-8');
 
 NanoClaw 大量使用同步文件操作（`*Sync`），因为许多操作在启动阶段或消息处理的同步路径中执行。Node.js 单线程模型下，同步操作会阻塞事件循环，但 NanoClaw 的设计是：启动阶段同步初始化，运行阶段通过文件轮询实现异步。
 
+#### 关键系统调用 / 参数与 OS 原语对应
+
+| 系统调用 | 作用 |
+|----------|------|
+| `open()` | 打开文件，返回 fd |
+| `fstat()` | 获取文件元数据（大小等） |
+| `read()` | 从 fd 读取数据到 buffer |
+| `close()` | 关闭 fd |
+
 ---
 
 ### 2.3 fs.mkdirSync({ recursive })
@@ -885,6 +925,10 @@ NanoClaw 大量使用同步文件操作（`*Sync`），因为许多操作在启�
 ```
 fs.mkdirSync(path: string, options?: { recursive: boolean; mode?: number }): void
 ```
+
+#### Node.js 官方文档解释
+
+`fs.mkdirSync(path[, options])` — 同步创建目录。默认只创建最后一级目录。当 `recursive: true` 时，自动创建所有不存在的父目录（类似 mkdir -p）。目录已存在时，如果不设 recursive 会抛出 EEXIST 异常；设了 recursive 则静默忽略。
 
 #### 操作系统层面的执行过程
 
@@ -933,6 +977,12 @@ fs.mkdirSync(ipcBaseDir, { recursive: true });
 fs.readdirSync(path: string, options?): string[]
 fs.statSync(path: string): fs.Stats
 ```
+
+#### Node.js 官方文档解释
+
+`fs.readdirSync(path[, options])` — 同步读取目录内容，返回文件名数组（非完整路径）。options 可指定编码、`withFileTypes: true`（返回 Dirent 对象数组，包含 name 和文件类型信息）。目录不存在时抛出异常。
+
+`fs.statSync(path[, options])` — 同步获取文件/目录的元信息，返回 fs.Stats 对象。包含 size（字节数）、atime/mtime/ctime（访问/修改/状态变更时间）、mode（权限位）、isFile()/isDirectory() 等方法。通过符号链接会自动解析到目标文件。如需获取链接本身的元信息，使用 fs.lstatSync()。
 
 #### 操作系统层面的执行过程
 
@@ -989,6 +1039,10 @@ for (const skillDir of fs.readdirSync(skillsSrc)) {
 fs.unlinkSync(path: string): void
 ```
 
+#### Node.js 官方文档解释
+
+`fs.unlinkSync(path)` — 同步删除文件（解除文件名到 inode 的链接）。如果文件是最后一个硬链接，则释放磁盘空间。不能删除目录（需要用 fs.rmdirSync）。文件不存在时抛出 ENOENT 异常。
+
 #### 操作系统层面
 
 `unlink()` 的名字有误导性——它不是"删除文件"，而是"解除目录项与 inode 的链接"。效果是：文件的目录项被移除，但如果进程仍然打开着这个文件（持有 fd），文件数据不会被删除，直到所有 fd 关闭且 inode 引用计数归零。
@@ -1027,6 +1081,10 @@ IPC 消息的生命周期：写入方创建 `.json` 文件 → 读取方扫描�
 ```
 fs.existsSync(path: string): boolean
 ```
+
+#### Node.js 官方文档解释
+
+`fs.existsSync(path)` — 同步检查文件或目录是否存在，返回布尔值。不推荐在 fs.open()、fs.readFile() 或 fs.writeFile() 之前使用此函数做存在性检查（存在 TOCTOU 竞争条件），建议直接操作并在 catch 中处理错误。但用于简单的存在性检查场景仍然常用。
 
 #### 操作系统层面
 
@@ -1071,6 +1129,12 @@ if (fs.existsSync(messagesDir)) {
 fs.openSync(path: string, flags: string, mode?: number): number  // 返回 fd
 fs.closeSync(fd: number): void
 ```
+
+#### Node.js 官方文档解释
+
+`fs.openSync(path[, flags][, mode])` — 同步打开文件并返回文件描述符（fd，非负整数）。flags 指定打开模式：'r'（只读）、'w'（写入，截断）、'a'（追加）等。mode 指定文件权限（八进制，默认 0o666）。返回的 fd 可用于 fs.readSync、fs.writeSync、fs.closeSync 等底层操作。
+
+`fs.closeSync(fd)` — 同步关闭文件描述符。关闭后该 fd 不再有效，重复关闭会抛出 EBADF 异常。进程退出时所有打开的 fd 会自动关闭，但显式关闭是良好实践，可以及时释放系统资源。
 
 #### 操作系统层面的执行过程
 
@@ -1157,6 +1221,10 @@ fork() 之后：
 fs.realpathSync(path: string, options?): string
 ```
 
+#### Node.js 官方文档解释
+
+`fs.realpathSync(path[, options])` — 同步解析路径中的符号链接和 `.`/`..` 引用，返回解析后的绝对路径。类似 shell 的 realpath 命令。如果路径中的任何部分不存在（无法解析），会抛出 ENOENT 异常。options 可指定编码。
+
 #### 操作系统层面
 
 `realpathSync` 解析路径中的所有符号链接，返回规范化的绝对路径。底层通过循环调用 `readlink()` 实现：
@@ -1211,6 +1279,14 @@ path.resolve(...paths: string[]): string
 path.join(...paths: string[]): string
 path.relative(from: string, to: string): string
 ```
+
+#### Node.js 官方文档解释
+
+`path.resolve([...paths])` — 将路径或路径片段解析为绝对路径。从右到左处理每个参数，直到构造出绝对路径。如果不传参数，返回当前工作目录的绝对路径。始终返回以 `/` 开头的路径（Unix）或盘符开头的路径（Windows）。不验证路径是否实际存在。
+
+`path.join([...paths])` — 使用平台特定的分隔符连接所有路径片段，并规范化结果路径（处理 `.` 和 `..`）。路径片段不要求是绝对路径。结果不一定是绝对路径（取决于输入）。主要用于拼接用户提供的路径部分。
+
+`path.relative(from, to)` — 返回从 from 到 to 的相对路径。如果两个路径在同一个根目录下，结果可能以 `..` 开头。常用于检查一个路径是否在另一个路径的子目录下。
 
 #### 操作系统层面
 
@@ -1290,6 +1366,10 @@ createServer(requestListener?: (req, res) => void): Server
 server.listen(port: number, host: string, callback?: () => void): Server
 ```
 
+#### Node.js 官方文档解释
+
+`http.createServer([options][, requestListener])` 创建一个 HTTP 服务器实例。requestListener 是一个自动添加到 'request' 事件的函数，接收两个参数：IncomingMessage（请求对象，包含 URL、headers、method 等）和 ServerResponse（响应对象，用于设置状态码、headers 和发送响应体）。返回 http.Server 实例，需要调用 `server.listen()` 开始监听。
+
 #### 操作系统层面的执行过程
 
 ```
@@ -1317,17 +1397,6 @@ createServer(callback)
     ▼
 回调函数处理请求
 ```
-
-#### 关键系统调用
-
-| 系统调用 | 作用 |
-|----------|------|
-| `socket()` | 创建 Socket，返回 fd |
-| `bind()` | 绑定到指定 IP 和端口 |
-| `listen()` | 开始监听，设置连接队列 |
-| `accept()` | 接受新连接，返回新的 fd |
-| `recv()` | 从 Socket 读取数据 |
-| `send()` | 向 Socket 写入数据 |
 
 #### NanoClaw 使用场景
 
@@ -1376,6 +1445,17 @@ Credential Proxy 的工作流：容器发送 API 请求 → Proxy 拦截 → 注
     │  :port (内部端口)              │  createServer() 监听                │
 ```
 
+#### 关键系统调用 / 参数与 OS 原语对应
+
+| 系统调用 | 作用 |
+|----------|------|
+| `socket()` | 创建 Socket，返回 fd |
+| `bind()` | 绑定到指定 IP 和端口 |
+| `listen()` | 开始监听，设置连接队列 |
+| `accept()` | 接受新连接，返回新的 fd |
+| `recv()` | 从 Socket 读取数据 |
+| `send()` | 向 Socket 写入数据 |
+
 ---
 
 ### 3.2 req.on('data') + Buffer.concat()
@@ -1385,6 +1465,12 @@ req.on('data', (chunk: Buffer) => void): void
 req.on('end', () => void): void
 Buffer.concat(list: Buffer[], totalLength?: number): Buffer
 ```
+
+#### Node.js 官方文档解释
+
+`request.on('data', callback)` 当请求体数据块到达时触发 'data' 事件。callback 接收一个 Buffer 参数（chunk）。HTTP 请求体以流的方式传输，'data' 事件可能触发多次（取决于数据大小和内部缓冲策略）。所有数据接收完毕后触发 'end' 事件。如果未注册 'data' 监听器，请求体将被丢弃。
+
+`Buffer.concat(list[, totalLength])` 将 Buffer 数组合并为一个新的 Buffer。list 必须是 Buffer 或 Uint8Array 数组。totalLength 可选，如果提供则用作预分配大小（提高性能），不提供则自动计算。返回的新 Buffer 包含所有输入 Buffer 的数据按顺序拼接。如果 list 为空，返回一个零长度的 Buffer。
 
 #### 操作系统层面的执行过程
 
@@ -1440,6 +1526,10 @@ req.on('end', () => {
 readable.pipe(writable: WritableStream, options?): WritableStream
 ```
 
+#### Node.js 官方文档解释
+
+`readable.pipe(destination[, options])` 将可读流的输出通过管道连接到可写流。数据自动从 source 流向 destination，无需手动管理 'data' 事件和写入。options 支持 `end: true`（默认，当 source 结束时自动调用 destination.end()）。返回 destination 流，支持链式调用。管道会自动管理背压（backpressure），当 destination 写入速度跟不上时会暂停 source。
+
 #### 操作系统层面的执行过程
 
 ```
@@ -1494,6 +1584,10 @@ upRes.pipe(res);
 ### 3.4 spawn() stdio 选项对比
 
 三种 stdio 模式的完整对比，结合 NanoClaw 两个使用场景：
+
+#### Node.js 官方文档解释
+
+spawn() 的 options.stdio 配置子进程的标准 I/O。接受字符串或数组：字符串 'pipe'/'inherit'/'ignore' 应用于所有三个 stdio；数组则分别配置 stdin(0)、stdout(1)、stderr(2)。数组元素可以是字符串（'pipe' 创建管道、'inherit' 继承父进程、'ignore' 丢弃）、fd 数字（直接使用已打开的文件描述符）、null/undefined（默认为 'pipe'）、或 Stream/IPC 对象。
 
 #### pipe 模式
 
@@ -1564,19 +1658,9 @@ Docker 是最流行的容器运行时，它通过 `/var/run/docker.sock`（Unix 
 os.platform(): string
 ```
 
-#### 操作系统层面
+#### Node.js 官方文档解释
 
-底层调用 `uname()` 系统调用（POSIX）或 `GetVersionExW()`（Windows），返回内核类型标识。等价于 `process.platform`——两者返回完全相同的值，区别是 `os.platform()` 是函数调用，`process.platform` 是启动时缓存的属性值（开销更低）。
-
-| 返回值 | 系统 |
-|--------|------|
-| `'darwin'` | macOS（Darwin 内核） |
-| `'linux'` | Linux |
-| `'win32'` | Windows（包括 64 位 — 历史命名） |
-| `'freebsd'` | FreeBSD |
-| `'aix'` | IBM AIX |
-
-> **为什么 64 位 Windows 也返回 `'win32'`？** 这是 Windows API 的历史遗留。Windows NT 内核从 3.1 版本开始使用 Win32 子系统名称，后续 64 位版本（Win64）仍沿用 Win32 子系统作为兼容层，因此 Node.js 统一返回 `'win32'`。用 `os.arch()` 区分 32/64 位（返回 `'x64'` 或 `'ia32'`）。
+`os.platform()` 返回标识操作系统平台的字符串。可能值包括 `'darwin'`（macOS）、`'linux'`、`'win32'`（Windows，包括 64 位）、`'freebsd'`、`'openbsd'`、`'aix'`、`'sunos'`。该返回值等同于 `process.platform`。注意 `'win32'` 始终用于 Windows，无论底层架构是 32 位还是 64 位。
 
 #### NanoClaw 使用场景
 
@@ -1602,12 +1686,43 @@ function detectProxyBindHost(): string {
 
 为什么需要区分平台？Docker Desktop 在 macOS 上运行于虚拟机中，`host.docker.internal` 自动解析到宿主机，所以只需绑定 `127.0.0.1`。裸机 Linux 上 Docker 直接用宿主内核，需要绑定 docker0 网桥 IP 让容器能访问宿主服务。
 
+#### 操作系统层面
+
+底层调用 `uname()` 系统调用（POSIX）或 `GetVersionExW()`（Windows），返回内核类型标识。等价于 `process.platform`——两者返回完全相同的值，区别是 `os.platform()` 是函数调用，`process.platform` 是启动时缓存的属性值（开销更低）。
+
+| 返回值 | 系统 |
+|--------|------|
+| `'darwin'` | macOS（Darwin 内核） |
+| `'linux'` | Linux |
+| `'win32'` | Windows（包括 64 位 — 历史命名） |
+| `'freebsd'` | FreeBSD |
+| `'aix'` | IBM AIX |
+
+> **为什么 64 位 Windows 也返回 `'win32'`？** 这是 Windows API 的历史遗留。Windows NT 内核从 3.1 版本开始使用 Win32 子系统名称，后续 64 位版本（Win64）仍沿用 Win32 子系统作为兼容层，因此 Node.js 统一返回 `'win32'`。用 `os.arch()` 区分 32/64 位（返回 `'x64'` 或 `'ia32'`）。
+
 ---
 
 ### 4.2 os.networkInterfaces()
 
 ```
 os.networkInterfaces(): { [name: string]: NetworkInterfaceInfo[] }
+```
+
+#### Node.js 官方文档解释
+
+`os.networkInterfaces()` 返回一个对象，键为网络接口名称（如 `'lo0'`、`'eth0'`、`'en0'`），值为该接口的地址信息数组。每个地址对象包含 `address`（IP 地址）、`netmask`（子网掩码）、`family`（`'IPv4'` 或 `'IPv6'`）、`mac`（MAC 地址）、`internal`（是否为回环接口）、`cidr`（CIDR 表示法）。仅返回已启用的接口。
+
+#### NanoClaw 使用场景
+
+**检测 docker0 网桥 IP**（`src/container-runtime.ts:34-39`）
+
+```typescript
+const ifaces = os.networkInterfaces();
+const docker0 = ifaces['docker0'];
+if (docker0) {
+  const ipv4 = docker0.find((a) => a.family === 'IPv4');
+  if (ipv4) return ipv4.address;  // 例如 '172.17.0.1'
+}
 ```
 
 #### 操作系统层面
@@ -1621,19 +1736,6 @@ os.networkInterfaces() 返回值示例：
   lo: [ { address: '127.0.0.1', family: 'IPv4', internal: true } ],
   eth0: [ { address: '192.168.1.100', family: 'IPv4', internal: false } ],
   docker0: [ { address: '172.17.0.1', family: 'IPv4', internal: false } ]
-}
-```
-
-#### NanoClaw 使用场景
-
-**检测 docker0 网桥 IP**（`src/container-runtime.ts:34-39`）
-
-```typescript
-const ifaces = os.networkInterfaces();
-const docker0 = ifaces['docker0'];
-if (docker0) {
-  const ipv4 = docker0.find((a) => a.family === 'IPv4');
-  if (ipv4) return ipv4.address;  // 例如 '172.17.0.1'
 }
 ```
 
@@ -1674,25 +1776,9 @@ if (docker0) {
 os.homedir(): string
 ```
 
-#### 操作系统层面
+#### Node.js 官方文档解释
 
-返回当前用户的主目录路径。底层解析逻辑因平台而异：
-
-**Linux/macOS 优先级**：环境变量 `HOME` > `/etc/passwd` 中当前用户的条目（通过 `getpwuid(getuid())->pw_dir` 读取）。
-
-**Windows 优先级**：环境变量 `USERPROFILE` > `HOMEDRIVE` + `HOMEPATH` 组合 > Shell API `SHGetFolderPath()`。
-
-```
-Linux/macOS:
-  process.env.HOME → '/home/user'
-  或 getpwuid(getuid())->pw_dir → '/home/user'
-
-Windows:
-  process.env.USERPROFILE → 'C:\Users\user'
-  或 process.env.HOMEDRIVE + process.env.HOMEPATH → 'C:' + '\Users\user'
-```
-
-> **`/etc/passwd` 是什么？** Linux 系统的用户账户数据库，每行一个用户，格式为 `username:x:uid:gid:gecos:home_dir:shell`。`getpwuid()` 是 POSIX C 库函数，通过 UID 查找用户信息。当 `HOME` 环境变量未设置时（罕见），Node.js 通过这个函数获取主目录。
+`os.homedir()` 返回当前用户的主目录路径。在 Unix 上通过环境变量 `$HOME` 获取，在 Windows 上通过用户配置获取。如果 `$HOME` 未设置，会尝试其他方式（如 `getpwuid`）。返回的是绝对路径字符串。
 
 #### NanoClaw 使用场景
 
@@ -1713,6 +1799,26 @@ function expandPath(p: string): string {
 
 将挂载白名单中的 `~/projects` 展开为 `/home/user/projects`，确保路径比较在相同的绝对路径空间中进行。
 
+#### 操作系统层面
+
+返回当前用户的主目录路径。底层解析逻辑因平台而异：
+
+**Linux/macOS 优先级**：环境变量 `HOME` > `/etc/passwd` 中当前用户的条目（通过 `getpwuid(getuid())->pw_dir` 读取）。
+
+**Windows 优先级**：环境变量 `USERPROFILE` > `HOMEDRIVE` + `HOMEPATH` 组合 > Shell API `SHGetFolderPath()`。
+
+```
+Linux/macOS:
+  process.env.HOME → '/home/user'
+  或 getpwuid(getuid())->pw_dir → '/home/user'
+
+Windows:
+  process.env.USERPROFILE → 'C:\Users\user'
+  或 process.env.HOMEDRIVE + process.env.HOMEPATH → 'C:' + '\Users\user'
+```
+
+> **`/etc/passwd` 是什么？** Linux 系统的用户账户数据库，每行一个用户，格式为 `username:x:uid:gid:gecos:home_dir:shell`。`getpwuid()` 是 POSIX C 库函数，通过 UID 查找用户信息。当 `HOME` 环境变量未设置时（罕见），Node.js 通过这个函数获取主目录。
+
 ---
 
 ## 第五节：环境与进程元信息
@@ -1722,6 +1828,10 @@ function expandPath(p: string): string {
 ```
 process.env: { [key: string]: string | undefined }
 ```
+
+#### Node.js 官方文档解释
+
+`process.env` 返回包含用户环境的对象，键为环境变量名，值为对应的字符串值。赋值可以修改当前进程的环境变量（如 `process.env.NODE_ENV = 'production'`），但修改不会影响已创建的子进程，需要通过 `spawn`/`exec` 的 `env` 选项传递。注意：环境变量值始终是字符串类型，删除属性使用 `delete process.env.VAR_NAME`。
 
 #### 操作系统层面
 
@@ -1779,6 +1889,10 @@ args.push('-e', 'ANTHROPIC_API_KEY=placeholder');
 process.cwd(): string
 ```
 
+#### Node.js 官方文档解释
+
+`process.cwd()` 返回 Node.js 进程的当前工作目录（Current Working Directory）。这个值在进程启动时确定，后续可以通过 `process.chdir()` 修改。返回的是绝对路径字符串，如果工作目录被删除，调用 `cwd()` 会抛出异常。
+
 #### 操作系统层面
 
 底层调用 `getcwd()` 系统调用（Windows 上为 `GetCurrentDirectoryW()`），返回进程的当前工作目录。每个进程维护一个 `cwd` 字段，指向内核中的一个 dentry（目录缓存项）。
@@ -1818,6 +1932,10 @@ NanoClaw 假设 `process.cwd()` 就是项目根目录，所有路径都基于此
 ```
 process.pid: number
 ```
+
+#### Node.js 官方文档解释
+
+`process.pid` 返回当前进程的 PID（Process ID），是操作系统分配给每个进程的唯一正整数标识符。PID 在进程生命周期内不变，进程退出后可被回收重用。在 Unix 系统上，可以用 `kill -0 <pid>` 检测 PID 对应的进程是否存活。
 
 #### 操作系统层面
 
