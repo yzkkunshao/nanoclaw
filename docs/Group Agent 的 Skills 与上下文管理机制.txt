@@ -1,0 +1,231 @@
+ ▐▛███▜▌   Claude Code v2.1.94
+▝▜█████▛▘  glm-5.1 · API Usage Billing
+  ▘▘ ▝▝    D:\project\nanoclaw
+
+❯ /explain group的agent对skills和上下文是怎么管理的，怎么跟claude结合？         
+
+● 我来深入分析 NanoClaw 中 group agent 如何管理 skills 和上下文，以及如何与
+  Claude 集成。
+
+● Explore(Explore agent skills/context system)
+  ⎿  Done (29 tool uses · 74.6k tokens · 2m 38s)
+  (ctrl+o to expand)
+
+● Group Agent 的 Skills 与上下文管理机制
+
+  整体架构
+
+                            NanoClaw 主进程 (Node.js)
+                            |
+          +-----------------+------------------+
+          |                 |                  |
+     Channel Layer     Router/Queue      Container Runner
+     (WhatsApp等)      (消息路由)         (Docker容器管理)
+          |                 |                  |
+          v                 v                  v
+     SQLite 存储      Group Queue        Docker Container
+                                        +-------------------+
+                                        |  Agent Runner     |
+                                        |  (Claude SDK)     |
+                                        |                   |
+                                        |  +-------------+  |
+                                        |  | Skills      |  |
+                                        |  | MCP Server  |  |
+                                        |  | CLAUDE.md   |  |
+                                        |  +-------------+  |
+                                        +-------------------+
+
+  ---
+  1. 上下文（Context）管理
+
+  每个 group 拥有完全隔离的文件系统上下文：
+
+  groups/
+    global/CLAUDE.md        ← 所有非 main group 共享的上下文
+    main/CLAUDE.md          ← 主控制组的模板
+    {group-name}/           ← 每个 group 的独立目录
+      CLAUDE.md             ← group 身份与指令（系统提示词）
+      conversations/        ← 对话归档（PreCompact hook 保存）
+      logs/                 ← 容器执行日志
+
+  系统提示词的组装方式（container/agent-runner/src/index.ts）：
+
+  +------------------------------------------+
+  |          Claude Agent SDK 输入           |
+  |                                          |
+  |  cwd: /workspace/group                  |
+  |    → 自动加载 groups/{name}/CLAUDE.md    |  ← group 自身指令
+  |                                          |
+  |  systemPrompt.append:                    |
+  |    → /workspace/global/CLAUDE.md         |  ← 全局共享指令（非main组）
+  |                                          |
+  |  additionalDirectories:                  |
+  |    → /workspace/extra/* 的 CLAUDE.md     |  ← 额外挂载目录的指令
+  |                                          |
+  |  resume: sessionId                      |  ← 会话延续
+  +------------------------------------------+
+
+  关键点：
+  - cwd 设为 /workspace/group，Claude SDK 自动读取该目录下的 CLAUDE.md
+  作为项目指令
+  - 非 main 组额外 append global/CLAUDE.md，共享全局知识
+  - Session 持续性：通过 sessionId + resumeSessionAt 跨容器调用保持对话连续
+  - 对话归档：PreCompact hook 在上下文压缩前把完整对话保存到 conversations/ 目录
+
+  ---
+  2. Skills 管理
+
+  Skills 分两层：容器层 和 项目层。
+
+  容器层 Skills（container/skills/）：
+
+  container/skills/
+    agent-browser/SKILL.md     ← 浏览器自动化
+    capabilities/SKILL.md      ← 系统能力报告
+    slack-formatting/SKILL.md  ← Slack 格式化
+    status/SKILL.md            ← 健康检查
+
+  同步机制（src/container-runner.ts:169-179）：
+
+  每次容器启动时，把 container/skills/ 同步复制到该 group 的 .claude/skills/
+  目录：
+
+  const skillsSrc = path.join(process.cwd(), 'container', 'skills');
+  const skillsDst = path.join(groupSessionsDir, 'skills');
+  // 逐目录复制到 group 的 .claude/skills/
+  for (const skillDir of fs.readdirSync(skillsSrc)) {
+    fs.cpSync(srcDir, dstDir, { recursive: true });
+  }
+
+  这样每个 group 的 .claude/skills/ 被挂载到容器内
+  /home/node/.claude/skills/，Claude SDK 自动发现并加载所有 SKILL.md。
+
+  容器启动时：
+    container/skills/  ──copy──>  data/sessions/{group}/.claude/skills/
+                                             |
+    Docker mount:                            v
+    data/sessions/{group}/.claude/  ──>  /home/node/.claude/
+                                             |
+    Claude SDK 自动扫描:                      v
+    /home/node/.claude/skills/*/SKILL.md  → 加载为可用 skill
+
+  ---
+  3. 与 Claude 的集成方式
+
+  Agent Runner 调用 Claude Agent SDK 的 query() 函数：
+
+  +---------------------------------------------------------------+
+  |                   Agent Runner (容器内)                         |
+  |                                                               |
+  |  query({                                                      |
+  |    prompt: MessageStream,           ← 用户消息流               |
+  |    options: {                                                 |
+  |      cwd: '/workspace/group',       ← group 目录               |
+  |      resume: sessionId,             ← 会话延续                 |
+  |      systemPrompt: {                                          |
+  |        type: 'preset',                                        |
+  |        preset: 'claude_code',                                 |
+  |        append: globalClaudeMd       ← 追加全局上下文            |
+  |      },                                                       |
+  |      allowedTools: [                ← 允许的工具列表            |
+  |        'Bash', 'Read', 'Write', 'Edit',                       |
+  |        'Glob', 'Grep', 'WebSearch',                           |
+  |        'Task', 'TeamCreate',        ← 子代理团队               |
+  |        'mcp__nanoclaw__*',          ← MCP 工具                 |
+  |      ],                                                       |
+  |      mcpServers: {                  ← MCP 服务器配置            |
+  |        nanoclaw: { ipc-mcp-stdio.ts }                          |
+  |      },                                                       |
+  |      hooks: {                                                |
+  |        PreCompact: [归档对话]        ← 上下文压缩前保存          |
+  |      }                                                        |
+  |    }                                                          |
+  |  })                                                           |
+  +---------------------------------------------------------------+
+
+  MCP Server（ipc-mcp-stdio.ts）提供 group agent 与宿主通信的工具：
+
+  ┌──────────────────────────┬─────────────────────────────┐
+  │         MCP 工具         │            作用             │
+  ├──────────────────────────┼─────────────────────────────┤
+  │ send_message             │ 向用户/group 发消息         │
+  ├──────────────────────────┼─────────────────────────────┤
+  │ schedule_task            │ 创建定时任务                │
+  ├──────────────────────────┼─────────────────────────────┤
+  │ list_tasks               │ 列出任务（main 可看所有组） │
+  ├──────────────────────────┼─────────────────────────────┤
+  │ pause/resume/cancel_task │ 任务生命周期管理            │
+  ├──────────────────────────┼─────────────────────────────┤
+  │ register_group           │ 注册新 group（仅 main）     │
+  └──────────────────────────┴─────────────────────────────┘
+
+  ---
+  4. 消息流完整路径
+
+  用户消息 (WhatsApp/Telegram)
+    │
+    v
+  Channel 适配器 → SQLite 存储
+    │
+    v
+  消息循环 (2s轮询) → Group Queue (并发控制, 最多5个容器)
+    │
+    v
+  container-runner.ts → 构建 Docker 容器:
+    │   - 挂载 group 目录 → /workspace/group
+    │   - 同步 skills → /home/node/.claude/skills/
+    │   - 配置 MCP server (nanoclaw 工具)
+    │   - 凭证代理 (容器不持有真实API key)
+    │   - 写入 ContainerInput JSON 到 stdin
+    │
+    v
+  agent-runner/index.ts:
+    │   - 读取 ContainerInput
+    │   - 加载 group CLAUDE.md (通过 cwd)
+    │   - 加载 global CLAUDE.md (append)
+    │   - 调用 Claude SDK query()
+    │
+    v
+  Claude Agent (SDK):
+    │   - 系统提示 = group CLAUDE.md + global CLAUDE.md
+    │   - 工具 = 文件操作 + Web + 子代理 + MCP
+    │   - Skills = 自动发现的 .claude/skills/*
+    │   - 生成响应
+    │
+    v
+  stdout 输出 → ---NANOCLAW_OUTPUT_START--- / ---NANOCLAW_OUTPUT_END---
+    │
+    v
+  宿主解析 → Router → Channel → 用户收到回复
+    │
+    v
+  Agent 轮询 IPC input 目录等待后续消息
+    │   - 新消息 → 新一轮 query (同一 session)
+    │   - _close 哨兵文件 → 容器退出
+
+  ---
+  核心设计总结
+
+  ┌────────────┬────────────────────────────────────────────────────────────┐
+  │    维度    │                            机制                            │
+  ├────────────┼────────────────────────────────────────────────────────────┤
+  │ 上下文隔离 │ 每个 group 独立目录，独立 CLAUDE.md，独立 .claude/ 设置    │
+  ├────────────┼────────────────────────────────────────────────────────────┤
+  │ 上下文层次 │ group 自身 CLAUDE.md（主） + global CLAUDE.md（附加） +    │
+  │            │ 额外挂载目录的 CLAUDE.md                                   │
+  ├────────────┼────────────────────────────────────────────────────────────┤
+  │ 会话延续   │ SQLite 存储 sessionId，容器重启后 resume 恢复对话          │
+  ├────────────┼────────────────────────────────────────────────────────────┤
+  │ Skills     │ 容器启动时从 container/skills/ 复制到 group 的             │
+  │ 注入       │ .claude/skills/，SDK 自动发现                              │
+  ├────────────┼────────────────────────────────────────────────────────────┤
+  │ 工具集成   │ Claude SDK 原生工具 + MCP Server（nanoclaw 工具集）+       │
+  │            │ 子代理团队                                                 │
+  ├────────────┼────────────────────────────────────────────────────────────┤
+  │ 安全隔离   │ 容器文件系统隔离 + 凭证代理（不持有真实 key） +            │
+  │            │ 挂载路径白名单 + IPC 权限控制                              │
+  ├────────────┼────────────────────────────────────────────────────────────┤
+  │ 对话持久化 │ PreCompact hook 在压缩前归档完整对话到 conversations/ 目录 │
+  └────────────┴────────────────────────────────────────────────────────────┘
+
+✻ Cooked for 4m 16s
